@@ -4,7 +4,8 @@ import { BreakdownList } from "@/components/ui/breakdown-list";
 import { colorFor } from "@/components/charts/colors";
 import { Sankey, type SankeyLink, type SankeyNode } from "@/components/charts/sankey";
 import Link from "next/link";
-import { clampPeriod, getLines, sumBy, UNCATEGORIZED, type Line } from "@/lib/queries";
+import { SalaryPeriodsChart } from "@/components/charts/salary-periods";
+import { clampPeriod, getLines, salaryPeriods, sumBy, UNCATEGORIZED, type Line } from "@/lib/queries";
 import { formatDate, formatEur, formatPercent } from "@/lib/format";
 import { getParam, periodFromParams, withParams, type SearchParams } from "@/lib/period";
 
@@ -194,6 +195,16 @@ export default async function CashFlowPage({ searchParams }: { searchParams: Pro
           <BreakdownList items={expenseItems} total={expenseTotal} max={12} />
         </section>
       </div>
+
+      <section id="gehaltsperioden" className="card mt-5 p-5">
+        <div className="mb-3">
+          <h2 className="font-semibold">Gehaltsperioden im Vergleich</h2>
+          <p className="text-xs text-muted">
+            Kontostand-Verlauf ab Gehaltseingang bis zum nächsten · alle Buchungen zählen · unabhängig vom Zeitraum oben · ★ Sonderzahlung
+          </p>
+        </div>
+        <SalaryPeriodsChart periods={salaryPeriods()} />
+      </section>
     </>
   );
 }

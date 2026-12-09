@@ -7,6 +7,7 @@ import {
 } from "@/db/schema";
 import { normalizeKey } from "@/lib/format";
 import { iso, monthsInPeriod } from "@/lib/period";
+import { buildPeriods, isSalary, periodSeries, SALARY_PAYER, type SalaryPeriodData } from "@/lib/salaryPeriods";
 
 export type LineKind = "income" | "expense" | "savings";
 
@@ -363,4 +364,26 @@ export function clampPeriod<P extends { from: string; to: string; preset: string
   const s = db.select({ min: sql<string | null>`min(${balanceSnapshots.date})` }).from(balanceSnapshots).get();
   const from = [r?.min, s?.min].filter((x): x is string => !!x).sort()[0] ?? iso(new Date());
   return { ...p, from, to: iso(new Date()) };
+}
+
+// ---------------------------------------------------------------- salary periods
+
+/** All salary periods (newest first) with their running balance; every visible booking counts. */
+export function salaryPeriods(): SalaryPeriodData[] {
+  const who = sql`lower(coalesce(${transactions.payee}, '') || ' ' || ${transactions.rawName})`;
+  const salaries = db.select().from(transactions)
+    .where(and(eq(transactions.hidden, false), sql`${transactions.amountCents} > 0`, sql`${who} like ${`%${SALARY_PAYER}%`}`))
+    .all().filter(isSalary).map((t) => ({ date: t.bookingDate, amountCents: t.amountCents }));
+  if (!salaries.length) return [];
+
+  const first = salaries.reduce((a, s) => (s.date < a ? s.date : a), salaries[0].date);
+  const daily = new Map(
+    db.select({ d: transactions.bookingDate, c: sql<number>`sum(${transactions.amountCents})` })
+      .from(transactions).where(and(eq(transactions.hidden, false), sql`${transactions.bookingDate} >= ${first}`))
+      .groupBy(transactions.bookingDate).all().map((r) => [r.d, r.c]),
+  );
+  // The open period ends today, or earlier if the newest import is older (no flat line over missing data).
+  const today = iso(new Date());
+  const lastBooking = [...daily.keys()].reduce((a, d) => (d > a ? d : a), first);
+  return buildPeriods(salaries, lastBooking < today ? lastBooking : today).map((p) => ({ ...p, series: periodSeries(p, daily) }));
 }
