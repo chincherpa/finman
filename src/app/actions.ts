@@ -8,7 +8,7 @@ import {
   type AccountType, type Rule,
 } from "@/db/schema";
 import { normalizeKey, parseGermanAmount } from "@/lib/format";
-import { importBankCsv, reResolve, type ImportSummary } from "@/lib/import/importer";
+import { importBankCsvWithAi, reResolve, type ImportSummary } from "@/lib/import/importer";
 import { importCategories, importMappings, type LookupImportResult } from "@/lib/import/lookups";
 import { payeeHistory as queryPayeeHistory } from "@/lib/queries";
 
@@ -37,7 +37,7 @@ export async function previewImportFiles(formData: FormData): Promise<ActionResu
   for (const f of formData.getAll("files")) {
     if (!(f instanceof File)) continue;
     try {
-      const summary = importBankCsv(db, f.name, Buffer.from(await f.arrayBuffer()), { dryRun: true });
+      const summary = await importBankCsvWithAi(db, f.name, Buffer.from(await f.arrayBuffer()), { dryRun: true });
       results.push({ file: f.name, summary });
     } catch (e) {
       results.push({ file: f.name, error: e instanceof Error ? e.message : String(e) });
@@ -51,7 +51,7 @@ export async function importFiles(formData: FormData): Promise<ActionResult<Arra
   for (const f of formData.getAll("files")) {
     if (!(f instanceof File)) continue;
     try {
-      const summary = importBankCsv(db, f.name, Buffer.from(await f.arrayBuffer()));
+      const summary = await importBankCsvWithAi(db, f.name, Buffer.from(await f.arrayBuffer()));
       results.push({ file: f.name, summary });
     } catch (e) {
       results.push({ file: f.name, error: e instanceof Error ? e.message : String(e) });

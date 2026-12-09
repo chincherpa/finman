@@ -98,7 +98,7 @@ export const transactions = sqliteTable(
     needsReview: integer("needs_review", { mode: "boolean" }).notNull().default(true),
     hidden: integer("hidden", { mode: "boolean" }).notNull().default(false),
     isTransfer: integer("is_transfer", { mode: "boolean" }).notNull().default(false),
-    resolvedBy: text("resolved_by", { enum: ["rule", "mapping", "category", "manual"] }),
+    resolvedBy: text("resolved_by", { enum: ["rule", "mapping", "category", "manual", "ai"] }),
   },
   (t) => [
     uniqueIndex("transactions_hash_idx").on(t.hash),

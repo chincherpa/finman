@@ -11,7 +11,8 @@ import { importCategories, importMappings } from "@/lib/import/lookups";
 import { importBankCsv, reResolve } from "@/lib/import/importer";
 
 const docs = path.join(process.cwd(), "documents");
-const sampleFile = fs.readdirSync(docs).find((f) => f.startsWith("umsaetze-"))!;
+// Fixture counts below belong to the January export; newer exports in documents/ are ignored.
+const sampleFile = fs.readdirSync(docs).find((f) => f.startsWith("umsaetze-") && f.includes("07.01.2026"))!;
 const sample = fs.readFileSync(path.join(docs, sampleFile));
 
 const HEADER =
@@ -72,6 +73,29 @@ describe("import", () => {
     expect(s2.duplicates).toBe(s1.inserted);
   });
 
+  it("dedupes re-exports that Excel mangled (E2E-ID, purpose, mandate ref changed)", () => {
+    const orig = `${HEADER}
+1;22.10.2026 08:18;22.10.2026;22.10.2026;-0,54;;Debitkartenzahlung;DM Drogerie//Stuttgart/DE;;;;000001393259;;DM DROGERIEMARKT;SAGT DANKE;69723046011384211026161659
+1;30.09.2026 08:32;30.09.2026;30.09.2026;1.098,83;;Gutschrift Überw.;Techniker Krankenkasse;;;;;;Monat 07-10/2026;;5508915358
+1;04.11.2026 00:05;04.11.2026;04.11.2026;-5,00;;Lastschrift;VHS;;;;;;Kurs 1;;A
+1;04.11.2026 00:05;04.11.2026;04.11.2026;-5,00;;Lastschrift;VHS;;;;;;Kurs 2;;B
+`;
+    const mangled = `${HEADER}
+1;22.10.2026 08:18;22.10.2026;22.10.2026;-0,54;;Debitkartenzahlung;DM Drogerie//Stuttgart/DE;;;;1393259;;DM DROGERIEMARKT;SAGT DANKE;6,9723E+25
+1;30.09.2026 08:32;30.09.2026;30.09.2026;1.098,83;;Gutschrift Überw.;Techniker Krankenkasse;;;;;;Monat 07-Okt 26;;5508915358
+1;04.11.2026 00:05;04.11.2026;04.11.2026;-5,00;;Lastschrift;VHS;;;;;;Kurs 1;;A
+1;04.11.2026 00:05;04.11.2026;04.11.2026;-5,00;;Lastschrift;VHS;;;;;;Kurs 2;;B
+1;04.11.2026 00:05;04.11.2026;04.11.2026;-5,00;;Lastschrift;VHS;;;;;;Kurs 3;;C
+1;05.11.2026 10:00;05.11.2026;05.11.2026;-1,00;;Lastschrift;Neu;;;;;;neu;;
+`;
+    expect(importBankCsv(db, "orig.csv", orig).inserted).toBe(4);
+    const s = importBankCsv(db, "mangled.csv", mangled);
+    expect(s.duplicates).toBe(4);
+    // Third VHS row with same minute/amount/name is a genuinely new booking.
+    expect(s.inserted).toBe(2);
+    expect(db.select().from(transactions).all()).toHaveLength(6);
+  });
+
   it("ignores pending card payments", () => {
     const pending = `${HEADER}\n1;05.01.2026 14:44;05.01.2026;;-14,65;;Kartenzahlung/-en;Kartenzahlung/-en;;;;;;EC 79982677 050126144447 04;;\n`;
     const s = importBankCsv(db, "a.csv", pending);
@@ -91,6 +115,32 @@ describe("import", () => {
     const unknown = db.select().from(transactions).where(eq(transactions.rawName, "Andreas Johann Pospiech")).get()!;
     expect(unknown.needsReview).toBe(true);
     expect(unknown.payee).toBeNull();
+  });
+
+  it("fills unresolved payees from AI suggestions and keeps them on re-resolve", () => {
+    const ai = new Map([
+      ["andreas johann pospiech", { payee: "Andreas Pospiech", category: "Edeka", confident: true }],
+    ]);
+    const s = importBankCsv(db, sampleFile, sample, { ai });
+    expect(s.aiResolved).toBeGreaterThan(0);
+    const t = db.select().from(transactions).where(eq(transactions.rawName, "Andreas Johann Pospiech")).get()!;
+    expect(t.payee).toBe("Andreas Pospiech");
+    expect(t.category).toBe("Edeka");
+    expect(t.resolvedBy).toBe("ai");
+    expect(t.needsReview).toBe(false);
+    // Known payees are never overridden by a suggestion.
+    expect(db.select().from(transactions).where(eq(transactions.rawName, "EDEKA WECKERT//STUTTGART/DE")).get()!.resolvedBy).not.toBe("ai");
+
+    reResolve(db);
+    expect(db.select().from(transactions).where(eq(transactions.id, t.id)).get()!.payee).toBe("Andreas Pospiech");
+  });
+
+  it("low-confidence AI suggestions stay in review", () => {
+    const ai = new Map([["andreas johann pospiech", { payee: "Andreas Pospiech", category: null, confident: false }]]);
+    importBankCsv(db, sampleFile, sample, { ai });
+    const t = db.select().from(transactions).where(eq(transactions.rawName, "Andreas Johann Pospiech")).get()!;
+    expect(t.payee).toBe("Andreas Pospiech");
+    expect(t.needsReview).toBe(true);
   });
 
   it("re-resolve leaves manual edits alone", () => {

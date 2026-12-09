@@ -77,13 +77,18 @@ export function ImportButton() {
                       <dt className="text-muted">Schon vorhanden</dt><dd>{r.summary.duplicates}</dd>
                       <dt className="text-muted">Vormerkungen ersetzt</dt><dd>{r.summary.replacedPending}</dd>
                       <dt className="text-muted">Vormerkungen entfernt</dt><dd>{r.summary.removedPending}</dd>
+                      <dt className="text-muted">Von KI zugeordnet</dt><dd>{r.summary.aiResolved}</dd>
                     </dl>
+                    {r.summary.aiError && <p className="mb-2 text-[13px] text-negative">{r.summary.aiError}</p>}
                     {r.summary.rows.length > 0 && (
                       <ul className="num divide-y divide-border rounded border border-border">
                         {r.summary.rows.map((row, i) => (
                           <li key={i} className="flex items-center justify-between gap-2 px-2 py-1">
                             <span className="truncate text-muted">{row.bookingDate}</span>
-                            <span className="truncate">{row.payee ?? row.rawName}</span>
+                            <span className="truncate" title={row.ai ? `${row.rawName} → ${row.payee} (${row.category ?? "keine Kategorie"})` : undefined}>
+                              {row.payee ?? row.rawName}
+                            </span>
+                            {row.ai && <span className="shrink-0 rounded bg-accent-soft px-1 text-[11px] text-accent">KI</span>}
                             {row.needsReview && <span className="shrink-0 text-accent">zu prüfen</span>}
                             <span className="shrink-0">{formatEur(row.amountCents, { sign: true })}</span>
                           </li>
@@ -123,6 +128,7 @@ export function ImportButton() {
                     <dt className="text-muted">Vormerkungen ersetzt</dt><dd>{r.summary.replacedPending}</dd>
                     <dt className="text-muted">Vormerkungen entfernt</dt><dd>{r.summary.removedPending}</dd>
                     <dt className="text-muted">Kontostände</dt><dd>{r.summary.balanceSnapshots}</dd>
+                    <dt className="text-muted">Von KI zugeordnet</dt><dd>{r.summary.aiResolved}</dd>
                     <dt className="text-muted">Zu prüfen</dt><dd className="font-semibold text-accent">{r.summary.needsReview}</dd>
                   </dl>
                 )}

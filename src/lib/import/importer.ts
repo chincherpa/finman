@@ -1,8 +1,10 @@
-import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, lte, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import { accounts, balanceSnapshots, categories, imports, payeeMappings, rules, transactions } from "@/db/schema";
+import { normalizeKey } from "@/lib/format";
+import { suggestForImport, type AiSuggestions } from "./ai";
 import { parseBankCsv, type ParsedRow } from "./parse";
-import { buildContext, resolve, type ResolveContext } from "./resolve";
+import { buildContext, isPlaceholderPayee, resolve, type Resolution, type ResolveContext } from "./resolve";
 
 export interface ImportPreviewRow {
   bookingDate: string;
@@ -12,6 +14,8 @@ export interface ImportPreviewRow {
   purpose: string;
   category: string | null;
   needsReview: boolean;
+  /** Payee/category came from the Claude suggestion. */
+  ai: boolean;
 }
 
 export interface ImportSummary {
@@ -25,10 +29,22 @@ export interface ImportSummary {
   pending: number;
   balanceSnapshots: number;
   needsReview: number;
+  /** Rows whose payee/category Claude filled in. */
+  aiResolved: number;
+  aiError?: string;
   rows: ImportPreviewRow[];
 }
 
 const DAY = 86_400_000;
+
+/**
+ * Fallback identity for a booking: fields Excel leaves intact when a CSV is opened and re-saved
+ * (it rewrites E2E-IDs as "6,9723E+25", strips leading zeros, turns "07-10" into "07-Okt"), which
+ * would otherwise change the row hash and re-insert the booking.
+ */
+function softKey(r: { bookedAt: string; amountCents: number; rawName: string }): string {
+  return `${r.bookedAt}|${r.amountCents}|${r.rawName}`;
+}
 
 /** Thrown to unwind a dry-run import transaction; carries the summary that would have been returned. */
 class DryRunRollback extends Error {
@@ -61,8 +77,19 @@ function ensureAccount(db: DB, accountNumber: string): number {
     .get().id;
 }
 
-function toValues(row: ParsedRow, accountId: number, importId: number, ctx: ResolveContext) {
+/** Deterministic resolution first; a Claude suggestion only fills what it left open. */
+function resolveWithAi(row: ParsedRow, ctx: ResolveContext, ai?: AiSuggestions): Omit<Resolution, "resolvedBy"> & { resolvedBy: Resolution["resolvedBy"] | "ai" } {
   const r = resolve(row, ctx);
+  if (!r.needsReview || !ai || (r.payee && isPlaceholderPayee(r.payee))) return r;
+  const s = ai.get(normalizeKey(row.rawName));
+  if (!s) return r;
+  const payee = r.payee ?? s.payee;
+  const category = r.category ?? s.category;
+  return { ...r, payee, category, resolvedBy: "ai", needsReview: !s.confident || !category };
+}
+
+function toValues(row: ParsedRow, accountId: number, importId: number, ctx: ResolveContext, ai?: AiSuggestions) {
+  const r = resolveWithAi(row, ctx, ai);
   return {
     accountId,
     importId,
@@ -90,7 +117,21 @@ function toValues(row: ParsedRow, accountId: number, importId: number, ctx: Reso
   };
 }
 
-export function importBankCsv(db: DB, filename: string, input: Buffer | string, opts: { dryRun?: boolean } = {}): ImportSummary {
+export interface ImportOptions {
+  dryRun?: boolean;
+  /** Claude suggestions for rows the mappings/rules can't resolve (see importBankCsvWithAi). */
+  ai?: AiSuggestions;
+  aiError?: string;
+}
+
+/** Like importBankCsv, but first asks Claude to name/categorize payees the DB doesn't know yet. */
+export async function importBankCsvWithAi(db: DB, filename: string, input: Buffer | string, opts: { dryRun?: boolean } = {}): Promise<ImportSummary> {
+  const rows = parseBankCsv(input);
+  const { suggestions, error } = await suggestForImport(db, rows, loadResolveContext(db));
+  return importBankCsv(db, filename, input, { ...opts, ai: suggestions, aiError: error });
+}
+
+export function importBankCsv(db: DB, filename: string, input: Buffer | string, opts: ImportOptions = {}): ImportSummary {
   const rows = parseBankCsv(input);
   if (rows.length === 0) throw new Error("Datei enthält keine Umsätze.");
   const accountNumber = rows[0].accountNumber;
@@ -105,7 +146,8 @@ export function importBankCsv(db: DB, filename: string, input: Buffer | string, 
 
       const s: ImportSummary = {
         importId, accountId, rowsRead: rows.length, inserted: 0, duplicates: 0,
-        replacedPending: 0, removedPending: 0, pending: 0, balanceSnapshots: 0, needsReview: 0, rows: [],
+        replacedPending: 0, removedPending: 0, pending: 0, balanceSnapshots: 0, needsReview: 0,
+        aiResolved: 0, aiError: opts.aiError, rows: [],
       };
 
       const existing = new Set(
@@ -115,6 +157,26 @@ export function importBankCsv(db: DB, filename: string, input: Buffer | string, 
       const pendingInDb = tx.select().from(transactions)
         .where(and(eq(transactions.accountId, accountId), eq(transactions.status, "pending"))).all();
       const consumedPending = new Set<number>();
+      const dates = rows.map((r) => r.bookingDate).filter(Boolean).sort();
+
+      // Booked rows already in the DB for this file's date range, counted per softKey. Counting (not a set)
+      // keeps genuinely identical bookings – same shop, amount and minute – that the file lists more often.
+      const softInDb = new Map<string, number>();
+      if (dates.length) {
+        const inRange = tx.select({ bookedAt: transactions.bookedAt, amountCents: transactions.amountCents, rawName: transactions.rawName })
+          .from(transactions)
+          .where(and(eq(transactions.accountId, accountId), eq(transactions.status, "booked"),
+            gte(transactions.bookingDate, dates[0]), lte(transactions.bookingDate, dates[dates.length - 1])))
+          .all();
+        for (const t of inRange) softInDb.set(softKey(t), (softInDb.get(softKey(t)) ?? 0) + 1);
+      }
+      const takeSoft = (key: string) => {
+        const n = softInDb.get(key) ?? 0;
+        if (n > 0) softInDb.set(key, n - 1);
+        return n > 0;
+      };
+      // Exact hash matches claim their DB row first, so a mangled row can't take it from them.
+      for (const row of rows) if (row.kind !== "skip" && existing.has(row.hash)) takeSoft(softKey(row));
 
       for (const row of rows) {
         if (row.kind === "balance" || row.kind === "skip") {
@@ -126,12 +188,12 @@ export function importBankCsv(db: DB, filename: string, input: Buffer | string, 
           }
           if (row.kind === "skip") continue;
         }
-        if (existing.has(row.hash)) {
+        if (existing.has(row.hash) || (row.kind !== "pending" && takeSoft(softKey(row)))) {
           s.duplicates++;
           continue;
         }
         existing.add(row.hash);
-        const values = toValues(row, accountId, importId, ctx);
+        const values = toValues(row, accountId, importId, ctx, opts.ai);
 
         // A booked card payment supersedes its earlier pending ("Kartenzahlung/-en") version.
         if (row.kind !== "pending" && row.terminalId) {
@@ -157,13 +219,14 @@ export function importBankCsv(db: DB, filename: string, input: Buffer | string, 
         s.rows.push({
           bookingDate: row.bookingDate, amountCents: row.amountCents, payee: values.payee,
           rawName: row.rawName, purpose: row.purpose, category: values.category, needsReview: values.needsReview,
+          ai: values.resolvedBy === "ai",
         });
+        if (values.resolvedBy === "ai") s.aiResolved++;
         if (values.status === "pending") s.pending++;
         if (values.needsReview) s.needsReview++;
       }
 
       // Pending rows inside this export's date range that the bank no longer lists are gone.
-      const dates = rows.map((r) => r.bookingDate).filter(Boolean).sort();
       const fileHashes = new Set(rows.map((r) => r.hash));
       const stale = pendingInDb.filter((p) => !consumedPending.has(p.id) && !fileHashes.has(p.hash) &&
         p.bookingDate >= dates[0] && p.bookingDate <= dates[dates.length - 1]);
@@ -196,6 +259,8 @@ export function reResolve(db: DB, opts: { onlyNeedsReview?: boolean } = {}): num
   db.transaction((tx) => {
     for (const t of rows) {
       const r = resolve(t, ctx);
+      // Keep Claude's suggestion unless mappings/rules now resolve the row properly.
+      if (t.resolvedBy === "ai" && r.needsReview) continue;
       if (r.payee === t.payee && r.category === t.category && r.needsReview === t.needsReview &&
         r.isTransfer === t.isTransfer && (r.comment === t.comment || !r.comment)) continue;
       tx.update(transactions).set({
