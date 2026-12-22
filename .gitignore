@@ -23,6 +23,10 @@
 
 /documents
 
+# bank exports (e.g. tranaktionen.csv for scripts/import-legacy.ts)
+/*.csv
+/*.zip
+
 # misc
 .DS_Store
 *.pem

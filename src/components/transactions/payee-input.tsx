@@ -37,11 +37,14 @@ function score(query: string, candidate: string) {
 }
 
 export function PayeeInput({
-  payees, value, onChange,
+  payees, value, onChange, autoFocus = true, placeholder, className = "input mt-1",
 }: {
   payees: string[];
   value: string;
   onChange: (v: string) => void;
+  autoFocus?: boolean;
+  placeholder?: string;
+  className?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [cursor, setCursor] = useState(-1);
@@ -70,9 +73,10 @@ export function PayeeInput({
     <div className="relative">
       <input
         ref={ref}
-        className="input mt-1"
+        className={className}
+        placeholder={placeholder}
         value={value}
-        autoFocus
+        autoFocus={autoFocus}
         autoComplete="off"
         onFocus={() => setOpen(true)}
         onBlur={() => setTimeout(() => setOpen(false), 150)}

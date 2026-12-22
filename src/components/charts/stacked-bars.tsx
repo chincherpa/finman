@@ -19,6 +19,7 @@ export function StackedBars({
       <ResponsiveContainer>
         <BarChart
           data={data}
+          stackOffset="sign"
           margin={{ top: 8, right: 8, left: 8, bottom: 0 }}
           onClick={(e) => {
             const label = (e as { activeLabel?: string } | null)?.activeLabel;

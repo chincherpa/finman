@@ -14,25 +14,36 @@ export function ImportButton() {
   const [preview, setPreview] = useState<Result[] | null>(null);
   const [formData, setFormData] = useState<FormData | null>(null);
   const [done, setDone] = useState<Result[] | null>(null);
+  /** Set once the user asked for AI suggestions; the import then uses the same ones. */
+  const [useAi, setUseAi] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [drag, setDrag] = useState(false);
 
   const upload = (files: FileList | null) => {
     if (!files?.length) return;
     const fd = new FormData();
     for (const f of files) fd.append("files", f);
-    start(async () => {
-      const r = await previewImportFiles(fd);
-      if (r.ok) {
-        setFormData(fd);
-        setPreview(r.data ?? []);
-      }
-    });
+    showPreview(fd, false);
   };
+
+  const showPreview = (fd: FormData, ai: boolean) => start(async () => {
+    setError(null);
+    try {
+      const r = await previewImportFiles(fd, ai);
+      if (!r.ok) return setError(r.error);
+      setFormData(fd);
+      setUseAi(ai);
+      setPreview(r.data ?? []);
+    } catch {
+      setError("Upload fehlgeschlagen. Datei zu groß (max. 25 MB) oder Server nicht erreichbar.");
+    }
+  });
+  const aiCandidates = preview?.reduce((a, r) => a + (r.summary?.aiCandidates ?? 0), 0) ?? 0;
 
   const confirm = () => {
     if (!formData) return;
     start(async () => {
-      const r = await importFiles(formData);
+      const r = await importFiles(formData, useAi);
       setPreview(null);
       setFormData(null);
       if (r.ok) setDone(r.data ?? []);
@@ -58,6 +69,7 @@ export function ImportButton() {
         <Upload size={14} /> {pending ? "Importiere…" : "CSV importieren"}
       </button>
       <input ref={input} type="file" accept=".csv,text/csv" multiple hidden onChange={(e) => { upload(e.target.files); e.target.value = ""; }} />
+      {error && <span className="text-[13px] text-negative">{error}</span>}
       {preview && (
         <div className="fixed inset-0 z-50 grid place-items-center bg-black/20" onClick={cancel}>
           <div className="card max-h-[80vh] w-[560px] overflow-y-auto p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
@@ -99,6 +111,16 @@ export function ImportButton() {
                 )}
               </div>
             ))}
+            {!useAi && aiCandidates > 0 && formData && (
+              <div className="mb-3 rounded-lg border border-border p-3 text-[13px]">
+                <button className="btn" disabled={pending} onClick={() => showPreview(formData, true)}>
+                  {pending ? "Frage KI…" : `${aiCandidates} unbekannte Empfänger per KI zuordnen`}
+                </button>
+                <p className="mt-2 text-xs text-muted">
+                  Sendet Bank-Empfänger, Verwendungszwecke, Beträge und Buchungsarten dieser Umsätze sowie deine Zuordnungen und Kategorien an Anthropic. Ohne Klick bleibt alles lokal.
+                </p>
+              </div>
+            )}
             <div className="flex gap-2">
               <button className="btn flex-1 justify-center" onClick={cancel} disabled={pending}>Abbrechen</button>
               <button className="btn btn-primary flex-1 justify-center" onClick={confirm} disabled={pending}>

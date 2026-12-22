@@ -33,7 +33,11 @@ export default async function CashFlowPage({ searchParams }: { searchParams: Pro
   const income = sumBy(incomeLines, incomeLabel, 1).filter((b) => b.cents > 0);
   const incomeTotal = income.reduce((a, b) => a + b.cents, 0);
   const groups = sumBy(expenseLines, (l) => l.kat0).filter((b) => b.cents > 0);
-  const expenseTotal = groups.reduce((a, b) => a + b.cents, 0);
+  const expenseTotal = expenseLines.reduce((a, l) => a - l.amountCents, 0);
+  // Groups/categories with more refunds than spending can't be an outflow; they feed the Sankey as a source.
+  const flowKey = (l: Line) => (mode === "categories" ? `${l.kat1}\u0000${l.kat0}` : l.kat0);
+  const refunded = new Map(sumBy(expenseLines, flowKey).filter((b) => b.cents < 0).map((b) => [b.key, -b.cents]));
+  const refundTotal = [...refunded.values()].reduce((a, c) => a + c, 0);
   const savings = savingsLines.reduce((a, l) => a - l.amountCents, 0);
   const net = incomeTotal - expenseTotal - savings;
   const groupColor = new Map(groups.map((g, i) => [g.key, colorFor(g.key, i)]));
@@ -44,6 +48,10 @@ export default async function CashFlowPage({ searchParams }: { searchParams: Pro
   for (const b of income) {
     nodes.push({ name: `src:${b.key}`, label: b.key, color: INCOME, depth: 0 });
     links.push({ source: `src:${b.key}`, target: "in", value: b.cents });
+  }
+  if (refundTotal > 0) {
+    nodes.push({ name: "refunds", label: "Erstattungen", color: "#86efac", depth: 0 });
+    links.push({ source: "refunds", target: "in", value: refundTotal });
   }
   if (net < 0) {
     nodes.push({ name: "src:reserve", label: "Aus Rücklagen", color: "#b9b5ac", depth: 0 });
@@ -88,6 +96,7 @@ export default async function CashFlowPage({ searchParams }: { searchParams: Pro
       : nodes.find((n) => n.name === sel)?.label ?? "";
     if (sel === "in") selLines = incomeLines;
     else if (sel === "savings") selLines = savingsLines;
+    else if (sel === "refunds") selLines = expenseLines.filter((l) => refunded.has(flowKey(l)));
     else if (sel.startsWith("ip:")) selLines = incomeLines.filter((l) => l.payee === sel.slice(3));
     else if (sel.startsWith("ep:")) selLines = expenseLines.filter((l) => l.payee === sel.slice(3));
     else if (sel.startsWith("src:")) selLines = incomeLines.filter((l) => incomeLabel(l) === sel.slice(4));

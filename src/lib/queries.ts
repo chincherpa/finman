@@ -5,8 +5,8 @@ import {
   accounts, balanceSnapshots, categories, imports, loans, payeeMappings, rules, splits, transactions,
   type Account, type Category, type Loan, type Split, type Transaction,
 } from "@/db/schema";
-import { normalizeKey } from "@/lib/format";
-import { iso, monthsInPeriod } from "@/lib/period";
+import { normalizeKey, parseAmountQuery } from "@/lib/format";
+import { getParam, getParams, iso, monthsInPeriod, periodFromParams, type SearchParams } from "@/lib/period";
 import { buildPeriods, isSalary, periodSeries, SALARY_PAYER, type SalaryPeriodData } from "@/lib/salaryPeriods";
 
 export type LineKind = "income" | "expense" | "savings";
@@ -31,13 +31,8 @@ const INCOME_GROUP = "Einnahme";
 const SAVINGS_GROUP = "Sparen";
 const REFUND_GROUP = "Erstattung";
 
-let categoryCache: { at: number; byKey: Map<string, Category> } | null = null;
-
 export function categoryMap(): Map<string, Category> {
-  if (categoryCache && Date.now() - categoryCache.at < 2000) return categoryCache.byKey;
-  const byKey = new Map(db.select().from(categories).all().map((c) => [c.nameKey, c]));
-  categoryCache = { at: Date.now(), byKey };
-  return byKey;
+  return new Map(db.select().from(categories).all().map((c) => [c.nameKey, c]));
 }
 
 /** Refund categories ("Amazon Flora Erstattung") are booked against their base category's group. */
@@ -74,7 +69,8 @@ export function getLines(range: { from: string; to: string }, accountId?: number
       let kind: LineKind = "expense";
       if (e.kat0 === INCOME_GROUP) kind = "income";
       else if (e.kat0 === SAVINGS_GROUP) kind = "savings";
-      else if (p.amountCents > 0) kind = "income";
+      // Money back in an expense category is a refund and reduces it; only unknown credits count as income.
+      else if (e.kat0 === UNCATEGORIZED && p.amountCents > 0) kind = "income";
       out.push({
         txId: t.id, date: t.bookingDate, month: t.bookingDate.slice(0, 7), amountCents: p.amountCents,
         payee: t.payee ?? (t.rawName || t.bookingType), category: p.category, ...e, kind,
@@ -152,8 +148,8 @@ export interface TxFilter {
   kat0?: string;
   kat1?: string;
   category?: string;
-  payee?: string;
-  excludePayee?: string;
+  payees?: string[];
+  excludePayees?: string[];
   month?: string;
   limit?: number;
 }
@@ -166,28 +162,58 @@ export interface TxRow extends Transaction {
   accountName: string;
 }
 
-export function listTransactions(f: TxFilter): { rows: TxRow[]; total: number; inCents: number; outCents: number; review: number } {
+/** Filter of the transactions list as encoded in the URL. The review queue ignores the period. */
+export function txFilterFromParams(sp: SearchParams, reviewQueue = false): TxFilter {
+  const { from, to } = reviewQueue ? { from: "1900-01-01", to: "2999-12-31" } : periodFromParams(sp);
+  return {
+    from, to,
+    tab: reviewQueue ? "review" : (getParam(sp, "tab") as TxTab) ?? "all",
+    q: getParam(sp, "q"),
+    type: getParam(sp, "type") as "in" | "out" | undefined,
+    accountId: Number(getParam(sp, "account")) || undefined,
+    kat0: getParam(sp, "kat0"),
+    kat1: getParam(sp, "kat1"),
+    category: getParam(sp, "category"),
+    payees: getParams(sp, "payee"),
+    excludePayees: getParams(sp, "excludePayee"),
+    month: getParam(sp, "month"),
+  };
+}
+
+/** Category names in use that belong to `want`; also finds names whose category no longer exists. */
+function usedCategories(level: "kat0" | "kat1", want: string): string[] {
+  const cats = categoryMap();
+  const used = [
+    ...db.selectDistinct({ c: transactions.category }).from(transactions).all(),
+    ...db.selectDistinct({ c: splits.category }).from(splits).all(),
+  ].map((r) => r.c).filter((c): c is string => !!c);
+  return [...new Set(used)].filter((c) => effective(c, cats)[level] === want);
+}
+
+/** Same definition of "uncategorised" as the reports: no category, or one that doesn't exist (any more). */
+function uncategorizedCond() {
+  const dead = usedCategories("kat0", UNCATEGORIZED);
+  const own = dead.length ? sql`(${transactions.category} is null or ${transactions.category} in ${dead})` : sql`${transactions.category} is null`;
+  const split = dead.length ? sql`(s.category is null or s.category in ${dead})` : sql`s.category is null`;
+  return sql`case when exists (select 1 from splits s where s.transaction_id = ${transactions.id})
+    then exists (select 1 from splits s where s.transaction_id = ${transactions.id} and ${split}) else ${own} end`;
+}
+
+function txWhere(f: TxFilter) {
   const conds = [sql`${transactions.bookingDate} between ${f.month ? `${f.month}-01` : f.from} and ${f.month ? `${f.month}-31` : f.to}`];
   const tab = f.tab ?? "all";
   if (tab === "hidden") conds.push(eq(transactions.hidden, true));
   else conds.push(eq(transactions.hidden, false));
   if (tab === "review") conds.push(eq(transactions.needsReview, true));
-  if (tab === "uncategorized") conds.push(sql`${transactions.category} is null and not exists (select 1 from splits s where s.transaction_id = ${transactions.id})`);
+  if (tab === "uncategorized") conds.push(uncategorizedCond());
   if (tab === "split") conds.push(sql`exists (select 1 from splits s where s.transaction_id = ${transactions.id})`);
   if (tab === "pending") conds.push(eq(transactions.status, "pending"));
   if (f.type === "in") conds.push(sql`${transactions.amountCents} > 0`);
   if (f.type === "out") conds.push(sql`${transactions.amountCents} < 0`);
   if (f.accountId) conds.push(eq(transactions.accountId, f.accountId));
   const payeeKey = sql`coalesce(${transactions.payee}, ${transactions.rawName})`;
-  if (f.payee) {
-    const list = f.payee.split(",").filter(Boolean);
-    if (list.length > 1) conds.push(sql`${payeeKey} in ${list}`);
-    else if (list.length === 1) conds.push(sql`${payeeKey} = ${list[0]}`);
-  }
-  if (f.excludePayee) {
-    const list = f.excludePayee.split(",").filter(Boolean);
-    if (list.length) conds.push(sql`${payeeKey} not in ${list}`);
-  }
+  if (f.payees?.length) conds.push(sql`${payeeKey} in ${f.payees}`);
+  if (f.excludePayees?.length) conds.push(sql`${payeeKey} not in ${f.excludePayees}`);
   if (f.category) {
     conds.push(sql`(${transactions.category} = ${f.category} or exists (select 1 from splits s where s.transaction_id = ${transactions.id} and s.category = ${f.category}))`);
   }
@@ -195,28 +221,35 @@ export function listTransactions(f: TxFilter): { rows: TxRow[]; total: number; i
     const want = f[level];
     if (!want) continue;
     if (want === UNCATEGORIZED) {
-      conds.push(sql`${transactions.category} is null`);
+      conds.push(uncategorizedCond());
       continue;
     }
-    const cats = categoryMap();
-    const names = [...cats.values()].filter((c) => effective(c.name, cats)[level] === want).map((c) => c.name);
+    const names = usedCategories(level, want);
     if (names.length) {
       conds.push(sql`(${transactions.category} in ${names} or exists (select 1 from splits s where s.transaction_id = ${transactions.id} and s.category in ${names}))`);
     } else conds.push(sql`0`);
   }
   if (f.q?.trim()) {
     const q = f.q.trim();
-    const amount = q.replace(/[€\s]/g, "").replace(/\./g, "").replace(",", ".");
     const like = `%${q}%`;
-    if (/^-?\d+(\.\d+)?$/.test(amount)) {
-      const cents = Math.round(Math.abs(Number(amount)) * 100);
-      conds.push(sql`abs(${transactions.amountCents}) = ${cents}`);
-    } else {
-      conds.push(sql`(${transactions.payee} like ${like} or ${transactions.rawName} like ${like} or ${transactions.purpose} like ${like}
-        or ${transactions.comment} like ${like} or ${transactions.category} like ${like})`);
-    }
+    const text = sql`(${transactions.payee} like ${like} or ${transactions.rawName} like ${like} or ${transactions.purpose} like ${like}
+        or ${transactions.comment} like ${like} or ${transactions.category} like ${like})`;
+    const cents = parseAmountQuery(q);
+    if (cents == null) conds.push(text);
+    // Long digit strings are usually invoice/customer numbers, so look in the texts as well.
+    else if (/^\d{5,}$/.test(q)) conds.push(sql`(abs(${transactions.amountCents}) = ${cents} or ${text})`);
+    else conds.push(sql`abs(${transactions.amountCents}) = ${cents}`);
   }
-  const where = and(...conds);
+  return and(...conds);
+}
+
+/** Ids of every match, not just the rows shown. */
+export function transactionIds(f: TxFilter): number[] {
+  return db.select({ id: transactions.id }).from(transactions).where(txWhere(f)).all().map((r) => r.id);
+}
+
+export function listTransactions(f: TxFilter): { rows: TxRow[]; total: number; inCents: number; outCents: number; review: number } {
+  const where = txWhere(f);
   const agg = db.select({
     total: sql<number>`count(*)`,
     inCents: sql<number>`coalesce(sum(case when ${transactions.amountCents} > 0 then ${transactions.amountCents} end), 0)`,
@@ -244,8 +277,7 @@ export function listTransactions(f: TxFilter): { rows: TxRow[]; total: number; i
 export function reviewCounts() {
   return db.select({
     review: sql<number>`coalesce(sum(case when ${transactions.needsReview} and not ${transactions.hidden} then 1 end), 0)`,
-    uncategorized: sql<number>`coalesce(sum(case when ${transactions.category} is null and not ${transactions.hidden}
-      and not exists (select 1 from splits s where s.transaction_id = ${transactions.id}) then 1 end), 0)`,
+    uncategorized: sql<number>`coalesce(sum(case when not ${transactions.hidden} and (${uncategorizedCond()}) then 1 end), 0)`,
   }).from(transactions).get()!;
 }
 

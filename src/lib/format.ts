@@ -7,6 +7,17 @@ export function parseGermanAmount(value: string): number {
   return Math.round(n * 100);
 }
 
+/**
+ * Amount typed into the search box → absolute cents, or null if it isn't one.
+ * "12,50" and "12.50" are both 12,50 €; dots followed by three digits group thousands ("1.234").
+ */
+export function parseAmountQuery(query: string): number | null {
+  const s = query.replace(/[€\s]/g, "").replace(/^[+-]/, "");
+  const m = s.match(/^(\d+|\d{1,3}(?:\.\d{3})+)(?:,(\d{1,2}))?$/) ?? s.match(/^(\d+)\.(\d{1,2})$/);
+  if (!m) return null;
+  return Number(m[1].replace(/\./g, "")) * 100 + Number((m[2] ?? "").padEnd(2, "0"));
+}
+
 /** "05.01.2026" → "2026-01-05". Returns null for empty input. */
 export function parseGermanDate(value: string): string | null {
   const m = value.trim().match(/^(\d{2})\.(\d{2})\.(\d{4})/);

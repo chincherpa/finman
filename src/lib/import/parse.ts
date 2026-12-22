@@ -74,11 +74,15 @@ function pick(row: Raw, ...names: string[]): string {
 
 export function parseBankCsv(input: Buffer | string): ParsedRow[] {
   const text = typeof input === "string" ? input : decodeBankFile(input);
-  const { data } = Papa.parse<Raw>(text, { header: true, delimiter: ";", skipEmptyLines: true });
+  // "greedy" also drops the ";;;;" rows Excel leaves behind.
+  const { data, meta } = Papa.parse<Raw>(text, { header: true, delimiter: ";", skipEmptyLines: "greedy" });
+  if (data.length && !meta.fields?.some((f) => f.trim() === "Buchungstag")) {
+    throw new Error("Spalte 'Buchungstag' fehlt – ist das ein Umsatz-Export?");
+  }
   // Identical rows (same shop, amount and minute) are legit – number them so hashes stay unique.
   const seen = new Map<string, number>();
 
-  return data.map((row) => {
+  return data.map((row, index) => {
     const vwz = Object.keys(row)
       .filter((k) => /^Vwz\.\d+$/.test(k))
       .sort((a, b) => Number(a.slice(4)) - Number(b.slice(4)))
@@ -100,6 +104,11 @@ export function parseBankCsv(input: Buffer | string): ParsedRow[] {
     } else if (bookingType === "Kartenzahlung/-en") {
       // Not-yet-booked card reservations: ignore, the booked version arrives in a later export.
       kind = "skip";
+    }
+
+    // Without a booking date the row would be stored but never show up in any period.
+    if (!bookingDate && (kind !== "skip" || balanceCents != null)) {
+      throw new Error(`Zeile ${index + 2}: Buchungstag "${pick(row, "Buchungstag")}" nicht lesbar (erwartet TT.MM.JJJJ). Es wurde nichts importiert.`);
     }
 
     const parsed: Omit<ParsedRow, "hash"> = {

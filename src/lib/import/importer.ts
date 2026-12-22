@@ -2,7 +2,7 @@ import { and, eq, gte, inArray, isNotNull, lte, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import { accounts, balanceSnapshots, categories, imports, payeeMappings, rules, transactions } from "@/db/schema";
 import { normalizeKey } from "@/lib/format";
-import { suggestForImport, type AiSuggestions } from "./ai";
+import { aiEnabled, countAiCandidates, suggestForImport, type AiSuggestions } from "./ai";
 import { parseBankCsv, type ParsedRow } from "./parse";
 import { buildContext, isPlaceholderPayee, resolve, type Resolution, type ResolveContext } from "./resolve";
 
@@ -32,6 +32,8 @@ export interface ImportSummary {
   /** Rows whose payee/category Claude filled in. */
   aiResolved: number;
   aiError?: string;
+  /** Unknown recipients Claude could be asked about; 0 when AI is off or was already used. */
+  aiCandidates?: number;
   rows: ImportPreviewRow[];
 }
 
@@ -53,11 +55,13 @@ class DryRunRollback extends Error {
   }
 }
 
-export function loadResolveContext(db: DB): ResolveContext {
+export function loadResolveContext(db: DB, opts: { independentTerminals?: boolean } = {}): ResolveContext {
+  const conds = [isNotNull(transactions.terminalId), isNotNull(transactions.payee), eq(transactions.needsReview, false)];
+  if (opts.independentTerminals) conds.push(inArray(transactions.resolvedBy, ["manual", "ai"]));
   const terminals = db
     .selectDistinct({ terminalId: transactions.terminalId, payee: transactions.payee })
     .from(transactions)
-    .where(and(isNotNull(transactions.terminalId), isNotNull(transactions.payee), eq(transactions.needsReview, false)))
+    .where(and(...conds))
     .all() as Array<{ terminalId: string; payee: string }>;
   return buildContext(
     db.select().from(payeeMappings).all(),
@@ -124,11 +128,17 @@ export interface ImportOptions {
   aiError?: string;
 }
 
-/** Like importBankCsv, but first asks Claude to name/categorize payees the DB doesn't know yet. */
-export async function importBankCsvWithAi(db: DB, filename: string, input: Buffer | string, opts: { dryRun?: boolean } = {}): Promise<ImportSummary> {
+/** Import, optionally asking Claude about unknown payees first. Bank data only leaves the machine with `useAi`. */
+export async function importBankCsvWithAi(db: DB, filename: string, input: Buffer | string, opts: { dryRun?: boolean; useAi?: boolean } = {}): Promise<ImportSummary> {
+  const { dryRun, useAi } = opts;
   const rows = parseBankCsv(input);
-  const { suggestions, error } = await suggestForImport(db, rows, loadResolveContext(db));
-  return importBankCsv(db, filename, input, { ...opts, ai: suggestions, aiError: error });
+  const ctx = loadResolveContext(db);
+  if (!useAi) {
+    const summary = importBankCsv(db, filename, input, { dryRun });
+    return { ...summary, aiCandidates: dryRun && aiEnabled() ? countAiCandidates(db, rows, ctx) : 0 };
+  }
+  const { suggestions, error } = await suggestForImport(db, rows, ctx);
+  return importBankCsv(db, filename, input, { dryRun, ai: suggestions, aiError: error });
 }
 
 export function importBankCsv(db: DB, filename: string, input: Buffer | string, opts: ImportOptions = {}): ImportSummary {
@@ -178,13 +188,12 @@ export function importBankCsv(db: DB, filename: string, input: Buffer | string, 
       // Exact hash matches claim their DB row first, so a mangled row can't take it from them.
       for (const row of rows) if (row.kind !== "skip" && existing.has(row.hash)) takeSoft(softKey(row));
 
+      const snapshots = new Map<string, number>();
+      const newDates = new Set<string>();
       for (const row of rows) {
         if (row.kind === "balance" || row.kind === "skip") {
           if (row.balanceCents != null) {
-            const res = tx.insert(balanceSnapshots)
-              .values({ accountId, date: row.bookingDate, balanceCents: row.balanceCents, source: "endsaldo" })
-              .onConflictDoNothing().run();
-            s.balanceSnapshots += res.changes;
+            if (!snapshots.has(row.bookingDate)) snapshots.set(row.bookingDate, row.balanceCents);
           }
           if (row.kind === "skip") continue;
         }
@@ -193,6 +202,7 @@ export function importBankCsv(db: DB, filename: string, input: Buffer | string, 
           continue;
         }
         existing.add(row.hash);
+        newDates.add(row.bookingDate);
         const values = toValues(row, accountId, importId, ctx, opts.ai);
 
         // A booked card payment supersedes its earlier pending ("Kartenzahlung/-en") version.
@@ -226,6 +236,18 @@ export function importBankCsv(db: DB, filename: string, input: Buffer | string, 
         if (values.needsReview) s.needsReview++;
       }
 
+      // A later export of the same day carries a newer closing balance. It is recognised by bringing new bookings
+      // for that day, so re-importing an older file never overwrites the newer balance.
+      for (const [date, balanceCents] of snapshots) {
+        const insert = tx.insert(balanceSnapshots).values({ accountId, date, balanceCents, source: "endsaldo" });
+        const res = newDates.has(date)
+          ? insert.onConflictDoUpdate({
+            target: [balanceSnapshots.accountId, balanceSnapshots.date, balanceSnapshots.source], set: { balanceCents },
+          }).run()
+          : insert.onConflictDoNothing().run();
+        s.balanceSnapshots += res.changes;
+      }
+
       // Pending rows inside this export's date range that the bank no longer lists are gone.
       const fileHashes = new Set(rows.map((r) => r.hash));
       const stale = pendingInDb.filter((p) => !consumedPending.has(p.id) && !fileHashes.has(p.hash) &&
@@ -251,7 +273,13 @@ export function importBankCsv(db: DB, filename: string, input: Buffer | string, 
  * Returns number of rows changed.
  */
 export function reResolve(db: DB, opts: { onlyNeedsReview?: boolean } = {}): number {
-  const ctx = loadResolveContext(db);
+  // Terminals learned from mappings/rules are re-learned below: otherwise a card payment would vouch for its
+  // own payee and keep it after the mapping behind it was deleted.
+  const ctx = loadResolveContext(db, { independentTerminals: true });
+  for (const t of db.select().from(transactions).where(and(isNotNull(transactions.terminalId), sql`coalesce(${transactions.resolvedBy}, '') not in ('manual', 'ai')`)).all()) {
+    const r = resolve({ ...t, terminalId: null }, ctx);
+    if (r.payee && !r.needsReview) ctx.payeeByTerminal.set(t.terminalId!, r.payee);
+  }
   const conds = [sql`coalesce(${transactions.resolvedBy}, '') != 'manual'`];
   if (opts.onlyNeedsReview) conds.push(eq(transactions.needsReview, true));
   const rows = db.select().from(transactions).where(and(...conds)).all();

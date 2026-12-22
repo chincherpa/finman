@@ -178,11 +178,14 @@ export function resolve(input: ResolveInput, ctx: ResolveContext): Resolution {
     }
   }
 
+  let ruleCategory: string | null = null;
   const rule = ctx.rules.find((r) => ruleMatches(r, input, payee));
   if (rule) {
     if (rule.setPayee) payee = rule.setPayee;
     if (rule.setComment != null && rule.setComment !== "") comment = rule.setComment;
-    if (rule.setCategory) category = rule.setCategory;
+    // Only categories that (still) exist; otherwise the row goes to review instead of keeping a dead name.
+    if (rule.setCategory) ruleCategory = ctx.categoryByKey.get(normalizeKey(rule.setCategory))?.name ?? null;
+    category = ruleCategory;
     if (rule.setTransfer) isTransfer = true;
     resolvedBy = "rule";
   }
@@ -193,6 +196,6 @@ export function resolve(input: ResolveInput, ctx: ResolveContext): Resolution {
   }
 
   // A rule that sets an explicit category is a deliberate decision, even for placeholder payees.
-  const needsReview = !payee || !category || (isPlaceholderPayee(payee) && !rule?.setCategory);
+  const needsReview = !payee || !category || (isPlaceholderPayee(payee) && !ruleCategory) || (!!rule?.setCategory && !ruleCategory);
   return { payee, category, comment, isTransfer, needsReview, resolvedBy };
 }

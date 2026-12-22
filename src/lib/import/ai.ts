@@ -69,6 +69,18 @@ function collectCandidates(rows: ParsedRow[], ctx: ResolveContext, skipHashes: S
   return [...byKey.values()];
 }
 
+function existingHashes(db: DB, rows: ParsedRow[]): Set<string> {
+  return new Set(
+    db.select({ hash: transactions.hash }).from(transactions)
+      .where(inArray(transactions.hash, rows.map((r) => r.hash))).all().map((r) => r.hash),
+  );
+}
+
+/** How many recipients would be sent to Claude. Purely local. */
+export function countAiCandidates(db: DB, rows: ParsedRow[], ctx: ResolveContext): number {
+  return collectCandidates(rows, ctx, existingHashes(db, rows)).length;
+}
+
 /** Same IBAN already booked and resolved → strong hint for payee and category. */
 function addIbanHints(db: DB, cands: Candidate[]) {
   const ibans = [...new Set(cands.map((c) => c.iban).filter(Boolean))];
@@ -160,11 +172,7 @@ export async function suggestForImport(db: DB, rows: ParsedRow[], ctx: ResolveCo
   const suggestions: AiSuggestions = new Map();
   if (!aiEnabled()) return { suggestions };
 
-  const existing = new Set(
-    db.select({ hash: transactions.hash }).from(transactions)
-      .where(inArray(transactions.hash, rows.map((r) => r.hash))).all().map((r) => r.hash),
-  );
-  const all = collectCandidates(rows, ctx, existing);
+  const all = collectCandidates(rows, ctx, existingHashes(db, rows));
   const now = Date.now();
   const todo: Candidate[] = [];
   for (const c of all) {

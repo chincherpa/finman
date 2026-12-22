@@ -1,8 +1,8 @@
 "use server";
 
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
-import { db } from "@/db/client";
+import { db, type DB } from "@/db/client";
 import {
   accounts, balanceSnapshots, categories, loans, payeeMappings, rules, splits, transactions,
   type AccountType, type Rule,
@@ -10,7 +10,9 @@ import {
 import { normalizeKey, parseGermanAmount } from "@/lib/format";
 import { importBankCsvWithAi, reResolve, type ImportSummary } from "@/lib/import/importer";
 import { importCategories, importMappings, type LookupImportResult } from "@/lib/import/lookups";
-import { payeeHistory as queryPayeeHistory } from "@/lib/queries";
+import { deleteCategories, renameCategoryRefs } from "@/lib/categories";
+import { payeeHistory as queryPayeeHistory, transactionIds, txFilterFromParams } from "@/lib/queries";
+import type { SearchParams } from "@/lib/period";
 
 function refresh() {
   revalidatePath("/", "layout");
@@ -32,12 +34,13 @@ function cents(value: string): number {
 
 // ---------------------------------------------------------------- import
 
-export async function previewImportFiles(formData: FormData): Promise<ActionResult<Array<{ file: string; summary?: ImportSummary; error?: string }>>> {
+/** `useAi` sends unknown recipients to Claude – only set it after the user asked for it. */
+export async function previewImportFiles(formData: FormData, useAi = false): Promise<ActionResult<Array<{ file: string; summary?: ImportSummary; error?: string }>>> {
   const results = [];
   for (const f of formData.getAll("files")) {
     if (!(f instanceof File)) continue;
     try {
-      const summary = await importBankCsvWithAi(db, f.name, Buffer.from(await f.arrayBuffer()), { dryRun: true });
+      const summary = await importBankCsvWithAi(db, f.name, Buffer.from(await f.arrayBuffer()), { dryRun: true, useAi });
       results.push({ file: f.name, summary });
     } catch (e) {
       results.push({ file: f.name, error: e instanceof Error ? e.message : String(e) });
@@ -46,12 +49,12 @@ export async function previewImportFiles(formData: FormData): Promise<ActionResu
   return { ok: true, data: results };
 }
 
-export async function importFiles(formData: FormData): Promise<ActionResult<Array<{ file: string; summary?: ImportSummary; error?: string }>>> {
+export async function importFiles(formData: FormData, useAi = false): Promise<ActionResult<Array<{ file: string; summary?: ImportSummary; error?: string }>>> {
   const results = [];
   for (const f of formData.getAll("files")) {
     if (!(f instanceof File)) continue;
     try {
-      const summary = await importBankCsvWithAi(db, f.name, Buffer.from(await f.arrayBuffer()));
+      const summary = await importBankCsvWithAi(db, f.name, Buffer.from(await f.arrayBuffer()), { useAi });
       results.push({ file: f.name, summary });
     } catch (e) {
       results.push({ file: f.name, error: e instanceof Error ? e.message : String(e) });
@@ -159,18 +162,96 @@ export async function setSplits(id: number, parts: Array<{ amount: string; categ
   }
 }
 
-export async function bulkUpdate(ids: number[], patch: { category?: string | null; payee?: string; hidden?: boolean; reviewed?: boolean; isTransfer?: boolean }): Promise<ActionResult> {
-  if (!ids.length) return { ok: true };
-  const set: Partial<typeof transactions.$inferInsert> = { resolvedBy: "manual" };
-  if (patch.category !== undefined) set.category = patch.category;
-  if (patch.payee !== undefined) set.payee = patch.payee;
-  if (patch.hidden !== undefined) set.hidden = patch.hidden;
-  if (patch.isTransfer !== undefined) set.isTransfer = patch.isTransfer;
-  if (patch.reviewed) set.needsReview = false;
-  if (patch.category) set.needsReview = false;
-  db.update(transactions).set(set).where(inArray(transactions.id, ids)).run();
-  refresh();
-  return { ok: true };
+export interface BulkPatch {
+  category?: string;
+  payee?: string;
+  comment?: string;
+  hidden?: boolean;
+  reviewed?: boolean;
+  isTransfer?: boolean;
+}
+
+const undoFields = {
+  id: transactions.id, payee: transactions.payee, category: transactions.category, comment: transactions.comment,
+  hidden: transactions.hidden, isTransfer: transactions.isTransfer, needsReview: transactions.needsReview, resolvedBy: transactions.resolvedBy,
+};
+export type TxUndo = Pick<typeof transactions.$inferSelect, keyof typeof undoFields>;
+
+/** SQLite allows ~32k bound values per statement. */
+function chunks<T>(list: T[], size = 5000): T[][] {
+  return Array.from({ length: Math.ceil(list.length / size) }, (_, i) => list.slice(i * size, (i + 1) * size));
+}
+
+/**
+ * Apply one change to many transactions. Returns the previous values for restoreTransactions().
+ * With `remember`, every distinct bank recipient in the selection is also saved as mapping to `patch.payee`.
+ */
+export async function bulkUpdate(ids: number[], patch: BulkPatch, remember = false): Promise<ActionResult<{ undo: TxUndo[]; reResolved: number }>> {
+  try {
+    const payee = patch.payee?.trim();
+    if (patch.payee !== undefined && !payee) throw new Error("Empfänger fehlt.");
+    if (patch.category !== undefined && !db.select().from(categories).where(eq(categories.name, patch.category)).get()) {
+      throw new Error(`Kategorie "${patch.category}" gibt es nicht.`);
+    }
+    const set: Record<string, unknown> = { resolvedBy: "manual" };
+    if (patch.category !== undefined) set.category = patch.category;
+    if (payee) set.payee = payee;
+    if (patch.comment !== undefined) set.comment = patch.comment;
+    if (patch.hidden !== undefined) set.hidden = patch.hidden;
+    if (patch.isTransfer !== undefined) set.isTransfer = patch.isTransfer;
+
+    if (patch.reviewed || patch.category || patch.isTransfer) set.needsReview = false;
+    else if (payee) set.needsReview = sql`case when ${transactions.category} is null then ${transactions.needsReview} else 0 end`;
+    else if (patch.isTransfer === false) {
+      set.needsReview = sql`case when (${transactions.payee} is not null and ${transactions.category} is not null)
+        or exists (select 1 from splits s where s.transaction_id = ${transactions.id}) then 0 else 1 end`;
+    }
+
+    const undo: TxUndo[] = [];
+    db.transaction((tx) => {
+      for (const part of chunks(ids)) {
+        undo.push(...tx.select(undoFields).from(transactions).where(inArray(transactions.id, part)).all());
+        if (remember && payee) {
+          const names = tx.selectDistinct({ rawName: transactions.rawName }).from(transactions)
+            .where(and(inArray(transactions.id, part), ne(transactions.rawName, ""))).all();
+          for (const { rawName } of names) {
+            tx.insert(payeeMappings).values({ rawName, rawKey: normalizeKey(rawName), payee })
+              .onConflictDoUpdate({ target: payeeMappings.rawKey, set: { payee } }).run();
+          }
+        }
+        tx.update(transactions).set(set).where(inArray(transactions.id, part)).run();
+      }
+    });
+    const reResolved = remember && payee ? reResolve(db, { onlyNeedsReview: true }) : 0;
+    refresh();
+    return { ok: true, data: { undo, reResolved } };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function restoreTransactions(undo: TxUndo[]): Promise<ActionResult> {
+  try {
+    db.transaction((tx) => {
+      for (const { id, payee, category, comment, hidden, isTransfer, needsReview, resolvedBy } of undo) {
+        tx.update(transactions).set({ payee, category, comment, hidden, isTransfer, needsReview, resolvedBy })
+          .where(eq(transactions.id, id)).run();
+      }
+    });
+    refresh();
+    return { ok: true };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** Ids of all transactions matching the list's current URL filter, including those beyond the display limit. */
+export async function matchingTransactionIds(sp: SearchParams, reviewQueue: boolean): Promise<ActionResult<number[]>> {
+  try {
+    return { ok: true, data: transactionIds(txFilterFromParams(sp, reviewQueue)) };
+  } catch (e) {
+    return fail(e);
+  }
 }
 
 export async function getPayeeHistory(payee: string): Promise<ActionResult<{ months: Array<{ month: string; cents: number; count: number }>; total: number }>> {
@@ -191,6 +272,18 @@ export async function deleteTransaction(id: number): Promise<ActionResult> {
 
 // ---------------------------------------------------------------- lookups CRUD
 
+/** Run a lookup change and apply it to all transactions that weren't edited manually. */
+function change(fn: () => void): ActionResult {
+  try {
+    fn();
+    reResolve(db);
+    refresh();
+    return { ok: true };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
 export async function saveMapping(m: { id?: number; rawName: string; payee: string; defaultComment: string }): Promise<ActionResult> {
   try {
     const values = { rawName: m.rawName.trim(), rawKey: normalizeKey(m.rawName), payee: m.payee.trim(), defaultComment: m.defaultComment.trim() };
@@ -205,10 +298,17 @@ export async function saveMapping(m: { id?: number; rawName: string; payee: stri
   }
 }
 
-export async function deleteMapping(id: number): Promise<ActionResult> {
-  db.delete(payeeMappings).where(eq(payeeMappings.id, id)).run();
-  refresh();
-  return { ok: true };
+export async function deleteMappings(ids: number[]): Promise<ActionResult> {
+  return change(() => {
+    for (const part of chunks(ids)) db.delete(payeeMappings).where(inArray(payeeMappings.id, part)).run();
+  });
+}
+
+export async function bulkUpdateMappings(ids: number[], payee: string): Promise<ActionResult> {
+  return change(() => {
+    if (!payee.trim()) throw new Error("Empfänger fehlt.");
+    for (const part of chunks(ids)) db.update(payeeMappings).set({ payee: payee.trim() }).where(inArray(payeeMappings.id, part)).run();
+  });
 }
 
 export async function saveCategory(c: { id?: number; name: string; kat0: string; kat1: string; kat2: string; fixed: boolean }): Promise<ActionResult> {
@@ -217,11 +317,10 @@ export async function saveCategory(c: { id?: number; name: string; kat0: string;
     if (!values.name || !values.kat0) throw new Error("Name und Kategorie 0 sind Pflicht.");
     if (c.id) {
       const old = db.select().from(categories).where(eq(categories.id, c.id)).get();
-      db.update(categories).set(values).where(eq(categories.id, c.id)).run();
-      if (old && old.name !== values.name) {
-        db.update(transactions).set({ category: values.name }).where(eq(transactions.category, old.name)).run();
-        db.update(splits).set({ category: values.name }).where(eq(splits.category, old.name)).run();
-      }
+      db.transaction((tx) => {
+        tx.update(categories).set(values).where(eq(categories.id, c.id!)).run();
+        if (old) renameCategoryRefs(tx as unknown as DB, old.name, values.name);
+      });
     } else db.insert(categories).values(values).run();
     reResolve(db, { onlyNeedsReview: true });
     refresh();
@@ -231,10 +330,20 @@ export async function saveCategory(c: { id?: number; name: string; kat0: string;
   }
 }
 
-export async function deleteCategory(id: number): Promise<ActionResult> {
-  db.delete(categories).where(eq(categories.id, id)).run();
-  refresh();
-  return { ok: true };
+export async function deleteCategoriesById(ids: number[]): Promise<ActionResult> {
+  return change(() => { for (const part of chunks(ids)) deleteCategories(db, part); });
+}
+
+export async function bulkUpdateCategories(ids: number[], patch: { kat0?: string; kat1?: string; kat2?: string; fixed?: boolean }): Promise<ActionResult> {
+  return change(() => {
+    const set: typeof patch = {};
+    if (patch.kat0?.trim()) set.kat0 = patch.kat0.trim();
+    if (patch.kat1?.trim()) set.kat1 = patch.kat1.trim();
+    if (patch.kat2?.trim()) set.kat2 = patch.kat2.trim();
+    if (patch.fixed !== undefined) set.fixed = patch.fixed;
+    if (!Object.keys(set).length) throw new Error("Nichts zu ändern.");
+    for (const part of chunks(ids)) db.update(categories).set(set).where(inArray(categories.id, part)).run();
+  });
 }
 
 export type RuleInput = Omit<typeof rules.$inferInsert, "id"> & { id?: number };
@@ -254,10 +363,18 @@ export async function saveRule(r: RuleInput): Promise<ActionResult<number>> {
   }
 }
 
-export async function deleteRule(id: number): Promise<ActionResult> {
-  db.delete(rules).where(eq(rules.id, id)).run();
-  refresh();
-  return { ok: true };
+export async function deleteRules(ids: number[]): Promise<ActionResult> {
+  return change(() => { for (const part of chunks(ids)) db.delete(rules).where(inArray(rules.id, part)).run(); });
+}
+
+export async function bulkUpdateRules(ids: number[], patch: { active?: boolean; setCategory?: string }): Promise<ActionResult> {
+  return change(() => {
+    const set: typeof patch = {};
+    if (patch.active !== undefined) set.active = patch.active;
+    if (patch.setCategory) set.setCategory = patch.setCategory;
+    if (!Object.keys(set).length) throw new Error("Nichts zu ändern.");
+    for (const part of chunks(ids)) db.update(rules).set(set).where(inArray(rules.id, part)).run();
+  });
 }
 
 // ---------------------------------------------------------------- accounts, balances, loans

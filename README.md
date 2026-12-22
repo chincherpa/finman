@@ -30,6 +30,19 @@ are re-resolved immediately. Manually edited transactions are never overwritten.
 Re-importing an overlapping export is safe: rows are deduplicated by hash, pending card payments are replaced by
 their booked version, and `**Endsaldo**` lines become balance snapshots for the net worth chart.
 
+### AI suggestions (optional)
+
+With `ANTHROPIC_API_KEY` set, the import preview offers to assign unknown recipients with Claude. Nothing is sent until
+you click that button. It then sends, for the unknown recipients, bank name, up to three purposes and amounts, booking types
+and earlier assignments of the same IBAN, plus all your mappings and category names. `AI_CATEGORIZE=0` hides the feature.
+
+## Changing many rows at once
+
+Transactions, mappings, categories and rules have checkboxes: Shift+click selects a range, the header selects everything
+shown. In the transaction list you can also select a whole day, add similar rows or select all matches beyond the 500 shown,
+then set payee and category together. *Zuordnung merken* saves the selected bank recipients as mappings; changes made
+without it can be undone.
+
 ## Reports
 
 - **Ausgaben** – expenses by group / category / payee (refunds netted against their base category, transfers and savings excluded)

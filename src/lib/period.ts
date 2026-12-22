@@ -50,6 +50,12 @@ export function getParam(sp: SearchParams, key: string): string | undefined {
   return Array.isArray(v) ? v[0] : v;
 }
 
+/** All values of a repeatable parameter (?payee=A&payee=B). Values may contain commas. */
+export function getParams(sp: SearchParams, key: string): string[] {
+  const v = sp[key];
+  return (Array.isArray(v) ? v : [v]).filter((x): x is string => !!x);
+}
+
 export function periodFromParams(sp: SearchParams): Period {
   const from = getParam(sp, "from");
   const to = getParam(sp, "to");
@@ -92,10 +98,7 @@ export function formatPeriod(p: { from: string; to: string }): string {
 /** Build a URL from current search params plus a patch (null/"" removes a key). */
 export function withParams(path: string, sp: SearchParams, patch: Record<string, string | null | undefined>): string {
   const next = new URLSearchParams();
-  for (const [k, v] of Object.entries(sp)) {
-    const val = Array.isArray(v) ? v[0] : v;
-    if (val) next.set(k, val);
-  }
+  for (const k of Object.keys(sp)) for (const v of getParams(sp, k)) next.append(k, v);
   for (const [k, v] of Object.entries(patch)) {
     if (v) next.set(k, v);
     else next.delete(k);
